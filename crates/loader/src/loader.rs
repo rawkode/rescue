@@ -372,8 +372,7 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             }
         }
 
-        // Cache miss: fetch from OCI registry.
-        let downloaded = self.registry.fetch_module_archive(base_module, version)?;
+        // Cache miss: fetch from the OCI registry under the cache's per-version lock.
         let writable = options
             .writable_cache
             .as_ref()
@@ -391,12 +390,9 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             });
         }
 
-        writable.write_extracted_to_disk(
-            base_module,
-            version,
-            &downloaded.module_file_bytes,
-            &downloaded.zip_bytes,
-        )
+        writable.ensure_extracted(base_module, version, || {
+            self.registry.fetch_module_archive(base_module, version)
+        })
     }
 }
 
@@ -2066,7 +2062,7 @@ deps: {
             std::process::id(),
             0xfeed_u32
         ));
-        let _ = std::fs::remove_dir_all(&temp_base);
+        let _ = crate::cache::remove_cache_dir(&temp_base);
         let work_dir = temp_base.join("work");
         let cache_dir = temp_base.join("cache");
         std::fs::create_dir_all(work_dir.join("cue.mod")).unwrap();
@@ -2194,6 +2190,6 @@ deps: {
             1
         );
 
-        let _ = std::fs::remove_dir_all(&temp_base);
+        let _ = crate::cache::remove_cache_dir(&temp_base);
     }
 }
