@@ -73,6 +73,12 @@ pub trait FileSystem: Send + Sync {
     fn is_file(&self, path: &Path) -> bool {
         self.exists(path) && !self.is_dir(path)
     }
+
+    /// Like [`Self::exists`], but reports errors other than "not found" (such as a permission
+    /// error) instead of treating the path as absent, like [`Path::try_exists`].
+    fn try_exists(&self, path: &Path) -> Result<bool, VfsError> {
+        Ok(self.exists(path))
+    }
 }
 
 impl<F: FileSystem + ?Sized> FileSystem for &F {
@@ -99,6 +105,11 @@ impl<F: FileSystem + ?Sized> FileSystem for &F {
     #[inline]
     fn is_file(&self, path: &Path) -> bool {
         (**self).is_file(path)
+    }
+
+    #[inline]
+    fn try_exists(&self, path: &Path) -> Result<bool, VfsError> {
+        (**self).try_exists(path)
     }
 
     #[inline]
@@ -139,6 +150,11 @@ impl<F: FileSystem + ?Sized> FileSystem for Arc<F> {
     }
 
     #[inline]
+    fn try_exists(&self, path: &Path) -> Result<bool, VfsError> {
+        (**self).try_exists(path)
+    }
+
+    #[inline]
     fn read_dir(&self, path: &Path) -> Result<Vec<DirEntry>, VfsError> {
         (**self).read_dir(path)
     }
@@ -165,6 +181,11 @@ impl FileSystem for OsFileSystem {
     #[inline]
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    #[inline]
+    fn try_exists(&self, path: &Path) -> Result<bool, VfsError> {
+        path.try_exists().map_err(|e| VfsError::from_io(path, e))
     }
 
     #[inline]
