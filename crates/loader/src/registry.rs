@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -14,6 +14,7 @@ use crate::auth::http_agent;
 use crate::auth::scope::Scope;
 use crate::auth::transport::RegistryAuth;
 use crate::error::LoaderError;
+use crate::modload_error::registry_message;
 use crate::module::go_quote;
 use crate::registry_config::is_valid_repository;
 use crate::semver;
@@ -117,6 +118,11 @@ pub struct DownloadedModuleArchive {
 
 /// Trait for fetching CUE modules from an OCI registry (or test mock).
 pub trait OciRegistryClient: Send + Sync {
+    /// Checks registry routing configuration before a module lookup, including cache hits.
+    fn check_config(&self) -> Result<(), LoaderError> {
+        Ok(())
+    }
+
     /// Fetches and parses the OCI manifest for `base_module@version`.
     fn fetch_module_manifest(
         &self,
@@ -157,6 +163,10 @@ pub trait OciRegistryClient: Send + Sync {
 }
 
 impl<R: OciRegistryClient + ?Sized> OciRegistryClient for &R {
+    fn check_config(&self) -> Result<(), LoaderError> {
+        (**self).check_config()
+    }
+
     fn fetch_module_manifest(
         &self,
         base_module: &str,
@@ -188,6 +198,10 @@ impl<R: OciRegistryClient + ?Sized> OciRegistryClient for &R {
 }
 
 impl<R: OciRegistryClient + ?Sized> OciRegistryClient for Arc<R> {
+    fn check_config(&self) -> Result<(), LoaderError> {
+        (**self).check_config()
+    }
+
     fn fetch_module_manifest(
         &self,
         base_module: &str,
@@ -262,14 +276,14 @@ struct TagsListResponse {
 /// Native OCI Distribution v2 client backed by `ureq`.
 #[derive(Debug)]
 pub struct UreqOciRegistryClient {
-    config: CueRegistryConfig,
+    config: OnceLock<Result<CueRegistryConfig, LoaderError>>,
     agent: Agent,
     auth: RegistryAuth,
 }
 
 impl Default for UreqOciRegistryClient {
     fn default() -> Self {
-        Self::new(CueRegistryConfig::from_env().unwrap_or_default())
+        Self::with_config(OnceLock::new(), Environment::process())
     }
 }
 
@@ -283,6 +297,10 @@ impl UreqOciRegistryClient {
     /// Creates an OCI client whose credentials come from `env`: `logins.json` in
     /// `$CUE_CONFIG_DIR` (or the OS config directory), then the Docker config it names.
     pub fn with_environment(config: CueRegistryConfig, env: Environment) -> Self {
+        Self::with_config(OnceLock::from(Ok(config)), env)
+    }
+
+    fn with_config(config: OnceLock<Result<CueRegistryConfig, LoaderError>>, env: Environment) -> Self {
         let agent = http_agent();
         Self {
             auth: RegistryAuth::new(env, agent.clone()),
@@ -296,12 +314,22 @@ impl UreqOciRegistryClient {
         Ok(Self::new(CueRegistryConfig::from_env()?))
     }
 
+    fn config(&self) -> Result<&CueRegistryConfig, LoaderError> {
+        self.config
+            .get_or_init(|| {
+                CueRegistryConfig::from_env()
+                    .map_err(|error| LoaderError::RegistryConfig(registry_message(&error)))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     fn resolve_loc(
         &self,
         base_module: &str,
         version: &str,
     ) -> Result<RegistryLocation, LoaderError> {
-        self.config
+        self.config()?
             .resolve(base_module, version)
             .ok_or_else(|| LoaderError::ModuleNotFound {
                 module: base_module.to_owned(),
@@ -400,6 +428,10 @@ impl UreqOciRegistryClient {
 }
 
 impl OciRegistryClient for UreqOciRegistryClient {
+    fn check_config(&self) -> Result<(), LoaderError> {
+        self.config().map(|_| ())
+    }
+
     fn fetch_module_manifest(
         &self,
         base_module: &str,
@@ -446,7 +478,7 @@ impl OciRegistryClient for UreqOciRegistryClient {
     }
 
     fn list_module_versions(&self, base_module: &str) -> Result<Vec<String>, LoaderError> {
-        let Some(loc) = self.config.resolve(base_module, "") else {
+        let Some(loc) = self.config()?.resolve(base_module, "") else {
             return Ok(Vec::new());
         };
         // Go's modregistry.Client.ModuleVersions skips prefixes that cannot

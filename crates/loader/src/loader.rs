@@ -3,16 +3,20 @@
 //! fallback, and optional `rayon` parallel loading.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
-use rscue_core::{DiagnosticSink, FileId, FileSystem, OsFileSystem, SourceMap, VfsErrorKind};
+use rscue_core::{
+    DiagnosticSink, FileId, FileSystem, OsFileSystem, SourceFile, SourceMap, VfsErrorKind,
+};
 use rustc_hash::FxHashMap;
 
 use crate::cache::CueCacheLayout;
-use crate::error::LoaderError;
+use crate::error::{LoaderError, diagnostic_filename};
 use crate::filter::{
     BuildDecision, BuildFilter, BuildFilterContext, BuildOptions, DefaultBuildFilter, ExcludeReason,
 };
@@ -32,6 +36,10 @@ use crate::replacement::{
     resolve_replacement_with_defaults, version as dependency_version,
 };
 use crate::scanner::{FastHeaderScanner, HeaderScanner, ScannedFileHeader};
+use crate::semver;
+
+const NO_MODULE_IMPORTS: &str = "imports are unavailable because there is no cue.mod/module.cue file";
+const MODULE_PROVIDING_PACKAGE: &str = "cannot find module providing package";
 
 /// Options controlling package loading and dependency resolution.
 #[derive(Clone, Debug)]
@@ -193,6 +201,8 @@ impl LoadResult {
 }
 
 /// Trait for loading CUE packages, directories, patterns, and standalone files.
+///
+/// Each failed load emits one diagnostic and returns its error to the caller.
 pub trait PackageLoader {
     /// Loads CLI-style arguments (`["."]`, `["./projects/rawkode.academy"]`, `[".:cuenv"]`, `["env.cue"]`, `["./..."]`).
     fn load_args<SM: SourceMap, D: DiagnosticSink>(
@@ -301,6 +311,59 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
         Vec::new()
     }
 
+    fn writable_cache<'a>(
+        &self,
+        options: &'a LoadOptions,
+        caches: &'a [CueCacheLayout],
+    ) -> Result<Cow<'a, CueCacheLayout>, TidyError> {
+        let cache = match options.writable_cache.as_ref().or_else(|| caches.first()) {
+            Some(cache) => Cow::Borrowed(cache),
+            None => Cow::Owned(CueCacheLayout::from_env()?),
+        };
+        cache.validate_root(&self.fs)?;
+        Ok(cache)
+    }
+
+    fn resolve_absolute_package(
+        &self,
+        target: &str,
+        options: &LoadOptions,
+    ) -> Result<(Version, PathBuf, PathBuf), LoaderError> {
+        let caches = self.effective_cache_roots(options);
+        let cache = OnceCell::new();
+        let cache_layout = || {
+            cache.get_or_init(|| {
+                self.registry.check_config()?;
+                self.writable_cache(options, &caches)
+            })
+            .as_deref()
+            .map_err(Clone::clone)
+        };
+        let registry = |cache: &CueCacheLayout| {
+            CacheRegistry::new(&self.registry, cache.clone(), &self.mod_parser)
+        };
+        crate::modload::update::resolve_absolute_package(
+            &self.fs,
+            target,
+            |path| registry(cache_layout()?).module_versions(path),
+            |module, cache_only| {
+                let writable = cache_layout()?;
+                for cache in caches.iter().chain(std::iter::once(writable)) {
+                    if let Some(root) =
+                        cache.find_extracted(&self.fs, module.base_path(), module.version())?
+                    {
+                        return Ok(Some(root));
+                    }
+                }
+                if cache_only || (!self.allow_disk_cache_write && options.writable_cache.is_none()) {
+                    return Ok(None);
+                }
+                registry(writable).fetch(module).map(Some)
+            },
+        )
+        .map_err(|error| LoaderError::PlainDiagnostic(error.to_string()))
+    }
+
     fn read_module_at_root(
         &self,
         root: &Path,
@@ -332,6 +395,18 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
         if self.fs.is_file(&mod_cue_path) {
             let src = self.fs.read_to_string(&mod_cue_path)?;
             let mf = self.mod_parser.parse_mod_file(&mod_cue_path, &src)?;
+            let mf = if mf.module.is_empty() {
+                self.mod_parser.parse_non_strict(&mod_cue_path, &src).map_err(|error| {
+                    let message = if matches!(error, crate::modfile::ModFileError::NoLanguageVersion(_)) {
+                        format!("{error}; run 'cue mod fix'")
+                    } else {
+                        error.to_string()
+                    };
+                    LoaderError::PlainDiagnostic(message)
+                })?
+            } else {
+                mf
+            };
             let mut context = ModuleContext {
                 root: root.to_path_buf(),
                 mod_file: Some(mf),
@@ -503,22 +578,18 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
         options: &LoadOptions,
     ) -> Result<PathBuf, LoaderError> {
         let (base_module, version) = (module.base_path(), module.version());
+        let cannot_fetch = |error| {
+            LoaderError::ImportRegistry(Box::new(wrap_module_error("cannot fetch", module, error)))
+        };
+        self.registry
+            .check_config()
+            .map_err(|error| cannot_fetch(error.into()))?;
         let caches = self.effective_cache_roots(options);
         for cache in &caches {
             if let Some(dir) = cache.find_extracted(&self.fs, base_module, version)? {
                 return Ok(dir);
             }
         }
-
-        // Cache miss: fetch from the OCI registry under the cache's per-version lock.
-        let writable = options
-            .writable_cache
-            .as_ref()
-            .or_else(|| caches.first())
-            .ok_or_else(|| LoaderError::CacheError {
-                path: PathBuf::from("cue/mod"),
-                message: "no writable CUE module cache directory configured".to_owned(),
-            })?;
 
         if !self.allow_disk_cache_write && options.writable_cache.is_none() {
             return Err(LoaderError::ModuleNotFound {
@@ -528,25 +599,16 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             });
         }
 
-        writable.ensure_extracted(base_module, version, || {
-            self.registry
-                .fetch_module_archive(base_module, version)
-                .map_err(|source| match source {
-                    LoaderError::RegistryError {
-                        status: None | Some(401), ..
-                    }
-                    | LoaderError::AuthError { .. } => {
-                        let error = TidyError::RegistryFailure {
-                            module: module.to_string(),
-                            source,
-                        };
-                        LoaderError::ImportRegistry(Box::new(wrap_module_error(
-                            "cannot fetch", module, error,
-                        )))
-                    }
-                    _ => source,
-                })
-        })
+        // Cache miss: fetch from the OCI registry under the cache's per-version lock.
+        self.writable_cache(options, &caches)
+            .map_err(cannot_fetch)?
+            .ensure_extracted(base_module, version, || {
+                self.registry.fetch_module_archive(base_module, version)
+            })
+            .map_err(|source| cannot_fetch(TidyError::RegistryFailure {
+                module: module.to_string(),
+                source,
+            }))
     }
 
     fn replacement(
@@ -636,6 +698,9 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
         caches: &[CueCacheLayout],
         options: &LoadOptions,
     ) -> Result<Option<ModuleFile>, LoaderError> {
+        self.registry
+            .check_config()
+            .map_err(|error| LoaderError::ModuleGraph(error.to_string()))?;
         for cache in caches {
             let path = cache.download_file(module.base_path(), module.version(), "mod")?;
             if self.fs.is_file(&path) {
@@ -648,25 +713,21 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             }
         }
 
-        let writable = options.writable_cache.as_ref().or_else(|| {
-            caches.first().filter(|_| self.allow_disk_cache_write)
-        });
-        let Some(cache) = writable else {
+        if !self.allow_disk_cache_write && options.writable_cache.is_none() {
             return Err(LoaderError::ModuleNotFound {
                 module: module.base_path().to_owned(),
                 version: module.version().to_owned(),
                 reason: "module metadata not in cache".to_owned(),
             });
-        };
+        }
+        let cache = self.writable_cache(options, caches)
+            .map_err(|error| LoaderError::ModuleGraph(error.to_string()))?;
         // Read only the module file when expanding the graph. Some of these
         // modules are never imported and their source archives are unnecessary.
-        CacheRegistry::new(&self.registry, cache.clone(), &self.mod_parser)
+        CacheRegistry::new(&self.registry, cache.into_owned(), &self.mod_parser)
             .mod_file(module)
             .map(Some)
-            .map_err(|error| LoaderError::PackageNotFound {
-                target: module.path().to_owned(),
-                reason: format!("cannot expand module graph: {error}"),
-            })
+            .map_err(|error| LoaderError::ModuleGraph(error.to_string()))
     }
 
     fn find_import_package(
@@ -678,10 +739,11 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
         options: &LoadOptions,
     ) -> Result<Option<ResolvedImportTarget>, LoaderError> {
         let local_dirs = self.find_local_cue_mod_pkg_dirs(&main.root, &import.path);
-        let mut candidates: Vec<_> = local_dirs
-            .iter()
-            .map(|(_, dir)| dir.display().to_string())
-            .collect();
+        let local_path = local_dirs
+            .first()
+            .and_then(|(_, path)| path.strip_prefix(&main.root).ok())
+            .map(Path::to_path_buf);
+        let mut candidates = Vec::new();
         let mut found = (!local_dirs.is_empty()).then(|| ResolvedImportTarget::Package {
             dirs: local_dirs,
             module_ctx: Some(Box::new(main.clone())),
@@ -690,7 +752,6 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
         });
 
         // Check every possible module prefix, since several modules can provide a package.
-        let mut ambiguous = false;
         let prefixes = std::iter::successors(Some(import.path.as_str()), |path| {
             path.rsplit_once('/').map(|(parent, _)| parent)
         });
@@ -740,9 +801,8 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             {
                 continue;
             }
-            candidates.push(path);
+            candidates.push((module.clone(), Path::new(sub_path)));
             if found.is_some() {
-                ambiguous = true;
                 continue;
             }
 
@@ -784,12 +844,13 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             });
         }
 
-        if ambiguous {
-            candidates.reverse();
-            return Err(LoaderError::AmbiguousImport {
-                import_path: import.to_string(),
-                candidates,
-            });
+        if candidates.len() + usize::from(local_path.is_some()) > 1 {
+            let local = new_version("local", "").expect("valid local module");
+            let locations = candidates.iter().rev().map(|(module, dir)| (module, *dir));
+            return Err(crate::modload::ambiguous_import(
+                &import.canonical_string(),
+                locations.chain(local_path.as_deref().map(|dir| (&local, dir))),
+            ));
         }
         Ok(found)
     }
@@ -815,6 +876,27 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
             .ok()?
             .is_none()
             .then_some(declared.module_key)
+    }
+
+    fn package_lookup_reason(
+        &self,
+        main: Option<&ModuleContext>,
+        parsed: &ImportPath,
+        import: crate::module::ImportPath<'_>,
+        error: &LoaderError,
+    ) -> String {
+        use std::fmt::Write;
+
+        let mut reason = match error {
+            LoaderError::PackageNotFound { reason, .. } if reason == MODULE_PROVIDING_PACKAGE => {
+                format!("{reason} {}", import.canonical())
+            }
+            _ => error.to_string(),
+        };
+        if let Some(module) = self.omitted_local_dependency(main, parsed) {
+            let _ = write!(reason, " (module {module} is declared in cue.mod/module.cue but missing from cue.mod/local-module.cue; try running \"cue mod tidy\")");
+        }
+        reason
     }
 }
 
@@ -926,7 +1008,7 @@ impl<F: FileSystem, M: ModFileParser, R: OciRegistryClient> CueModuleRegistry<F,
 
         Err(LoaderError::PackageNotFound {
             target: import_path.to_string(),
-            reason: "cannot find module providing package".to_owned(),
+            reason: MODULE_PROVIDING_PACKAGE.to_owned(),
         })
     }
 }
@@ -1026,9 +1108,9 @@ where
         }
     }
 
-    fn load_package_dirs<SM: SourceMap, D: DiagnosticSink>(
+    fn load_package_dirs<SM: SourceMap>(
         &mut self,
-        session: &mut LoadSession<'_, SM, D>,
+        session: &mut LoadSession<'_, SM>,
         spec: PackageDirSpec<'_>,
     ) -> Result<Vec<usize>, LoaderError> {
         if spec.dirs.is_empty() {
@@ -1094,7 +1176,8 @@ where
         }
 
         let scanned_leaf = self.read_and_scan_files(&leaf_candidates, session.options)?;
-        let all_packages_mode = spec.requested_pkg == Some("*");
+        let absolute_package = spec.in_main_module && spec.resolved_module_version.is_some();
+        let all_packages_mode = spec.requested_pkg == Some("*") && !absolute_package;
 
         struct Candidate {
             path: PathBuf,
@@ -1108,7 +1191,7 @@ where
         for (path, source, header) in scanned_leaf {
             let file_pkg = header.package.as_deref().unwrap_or("_");
             if let Some(want) = spec.requested_pkg {
-                if want != "*" && file_pkg != want {
+                if !all_packages_mode && file_pkg != want {
                     ignored_files.push(IgnoredFile {
                         path,
                         reason: if file_pkg == "_" {
@@ -1165,6 +1248,32 @@ where
         }
 
         if pkg_buckets.is_empty() {
+            if absolute_package && let Some(qualifier) = spec.requested_pkg {
+                // The versioned loader passes the qualifier to a single package lookup.
+                if qualifier == "*" {
+                    let mut reasons = String::new();
+                    for file in &ignored_files {
+                        if let ExcludeReason::PackageMismatch { found, .. } = &file.reason {
+                            let path = diagnostic_filename(session.working_dir, &file.path);
+                            let _ = write!(reasons, "\n    {path}: package is {found}, want *");
+                        }
+                    }
+                    if !reasons.is_empty() {
+                        return Err(LoaderError::PlainDiagnostic(format!(
+                            "build constraints exclude all CUE files in {}:*:{reasons}",
+                            spec.display_import_path
+                        )));
+                    }
+                }
+                let excluded = ignored_files.iter().filter(|file| matches!(
+                    file.reason, ExcludeReason::IgnoreAttr | ExcludeReason::BuildTagMismatch { .. }
+                )).count();
+                let reason = crate::modload::missing_package_files(qualifier, excluded);
+                return Err(LoaderError::PlainDiagnostic(format!(
+                    "cannot find package {}: {reason}",
+                    go_quote(spec.display_import_path, '"')
+                )));
+            }
             return Err(LoaderError::NoCueFiles {
                 target: spec.display_import_path.to_owned(),
                 dir: primary_dir,
@@ -1303,9 +1412,9 @@ where
         Ok(loaded_indices)
     }
 
-    fn finalize_package_with_imports<SM: SourceMap, D: DiagnosticSink>(
+    fn finalize_package_with_imports<SM: SourceMap>(
         &mut self,
-        session: &mut LoadSession<'_, SM, D>,
+        session: &mut LoadSession<'_, SM>,
         input: FinalizedPackageInput<'_>,
     ) -> Result<usize, LoaderError> {
         let mut stdlib_imports = Vec::new();
@@ -1313,8 +1422,51 @@ where
         let mut resolved_import_map = BTreeMap::new();
 
         session.import_stack.push(input.canonical_key.clone());
+        let has_module = input
+            .main_module
+            .or(input.from_module)
+            .and_then(|ctx| ctx.mod_file.as_ref())
+            .is_some_and(|file| !file.module.is_empty());
+        let importing_package = || {
+            input.from_module
+                .and_then(|ctx| ctx.mod_file.as_ref())
+                .filter(|file| {
+                    !file.module.is_empty() && input.canonical_key != "command-line-arguments"
+                })
+                .map(|file| {
+                    let pkg = compute_display_import_path(input.from_module, &input.dir, None);
+                    let major = file.major_version.as_deref().unwrap_or("v0");
+                    format!("{pkg}@{major}")
+                })
+                .unwrap_or_default()
+        };
 
         for raw in input.raw_imports {
+            let import = parse_import_path(&raw);
+            let at_import = |package, reason| LoaderError::ImportDiagnostic {
+                packages: vec![package],
+                positions: import_position(session.source_map, &input.files, &raw)
+                    .into_iter()
+                    .collect(),
+                working_dir: session.working_dir.to_path_buf(),
+                reason,
+            };
+            let import_failed = |reason: &str| {
+                at_import(importing_package(), package_lookup_error(import, reason))
+            };
+            let is_external = import.path.split('/').next().is_some_and(|part| part.contains('.'));
+            if is_external && !session.options.skip_imports {
+                if let Err(error) = crate::module::check_import_path(&raw) {
+                    return Err(if has_module {
+                        import_failed(&error.to_string())
+                    } else {
+                        at_import(String::new(), error.to_string())
+                    });
+                }
+                if !has_module {
+                    return Err(at_import(String::new(), NO_MODULE_IMPORTS.to_owned()));
+                }
+            }
             let parsed = ImportPath::parse(&raw)?;
             if parsed.is_stdlib() {
                 let canon = parsed.canonical_string();
@@ -1344,48 +1496,12 @@ where
                     session.options,
                 )
                 .map_err(|error| {
-                    let at_import = |mut message: String| {
-                        let locations = import_locations(session, &input.files, &raw);
-                        if !locations.is_empty() {
-                            message.push(':');
-                            message.push_str(&locations);
-                        }
-                        LoaderError::PlainDiagnostic(message)
-                    };
-                    let reason = match &error {
-                        LoaderError::ImportFailed(_) => return at_import(error.to_string()),
-                        LoaderError::ModuleGraph(_) | LoaderError::ImportRegistry(_) => error.to_string(),
-                        LoaderError::PackageNotFound { reason, .. } => {
-                            let omitted = self.registry.omitted_local_dependency(input.main_module, &parsed);
-                            let in_main_module = input.from_module.is_some_and(|ctx| {
-                                ctx.version.is_none() && ctx.mod_file.is_some()
-                            });
-                            if omitted.is_none()
-                                && (!in_main_module || reason != "cannot find module providing package")
-                            {
-                                session.diagnostics.emit(error.to_diagnostic());
-                                return error;
-                            }
-                            let mut reason = format!("cannot find module providing package {raw}");
-                            if let Some(module) = omitted {
-                                use std::fmt::Write;
-                                let _ = write!(reason, " (module {module} is declared in cue.mod/module.cue but missing from cue.mod/local-module.cue; try running \"cue mod tidy\")");
-                            }
-                            reason
-                        }
-                        _ => {
-                            session.diagnostics.emit(error.to_diagnostic());
-                            return error;
-                        }
-                    };
-                    let pkg = compute_display_import_path(input.from_module, &input.dir, None);
-                    let major = input
-                        .from_module
-                        .and_then(|ctx| ctx.mod_file.as_ref())
-                        .and_then(|mf| mf.major_version.as_deref())
-                        .unwrap_or("v0");
-                    let quoted = go_quote(&raw, '"');
-                    at_import(format!("{pkg}@{major}: import failed: cannot find package {quoted}: {reason}"))
+                    if let LoaderError::ImportFailed(message) = error {
+                        return at_import(String::new(), message);
+                    }
+                    import_failed(&self.registry.package_lookup_reason(
+                        input.main_module, &parsed, import, &error,
+                    ))
                 })?;
 
             if let ResolvedImportTarget::Package {
@@ -1407,7 +1523,13 @@ where
                         in_main_module: dep_in_main,
                         resolved_module_version,
                     },
-                )?;
+                ).map_err(|mut error| {
+                    if let LoaderError::ImportDiagnostic { packages, positions, .. } = &mut error {
+                        packages.push(importing_package());
+                        positions.extend(import_position(session.source_map, &input.files, &raw));
+                    }
+                    error
+                })?;
                 if let Some(&dep_idx) = dep_indices.first() {
                     let dep_key = session.result.packages[dep_idx].import_path.clone();
                     resolved_import_map.insert(raw, dep_key.clone());
@@ -1448,9 +1570,9 @@ where
         Ok(idx)
     }
 
-    fn load_wildcard_pattern<SM: SourceMap, D: DiagnosticSink>(
+    fn load_wildcard_pattern<SM: SourceMap>(
         &mut self,
-        session: &mut LoadSession<'_, SM, D>,
+        session: &mut LoadSession<'_, SM>,
         working_dir: &Path,
         pattern: &str,
         requested_pkg: Option<&str>,
@@ -1588,11 +1710,10 @@ where
     }
 }
 
-struct LoadSession<'a, SM, D> {
+struct LoadSession<'a, SM> {
     working_dir: &'a Path,
     options: &'a LoadOptions,
     source_map: &'a mut SM,
-    diagnostics: &'a mut D,
     import_stack: Vec<String>,
     result: LoadResult,
 }
@@ -1647,6 +1768,13 @@ where
                 pkg_targets.push(arg);
             }
         }
+        if pkg_targets.len() > 1 && pkg_targets.iter().any(|target| is_absolute_package(target)) {
+            let error = LoaderError::PlainDiagnostic(
+                "only a single package with absolute version may be specified".to_owned(),
+            );
+            diagnostics.emit(error.to_diagnostic());
+            return Err(error);
+        }
 
         let mut result = LoadResult::default();
         for target in pkg_targets {
@@ -1671,6 +1799,38 @@ where
         source_map: &mut SM,
         diagnostics: &mut D,
     ) -> Result<LoadResult, LoaderError> {
+        self.load_package_target(working_dir, target, options, source_map)
+            .inspect_err(|error| diagnostics.emit(error.to_diagnostic()))
+    }
+
+    fn load_files<SM: SourceMap, D: DiagnosticSink>(
+        &mut self,
+        working_dir: &Path,
+        files: &[&Path],
+        options: &LoadOptions,
+        source_map: &mut SM,
+        diagnostics: &mut D,
+    ) -> Result<LoadResult, LoaderError> {
+        self.load_explicit_files(working_dir, files, options, source_map)
+            .inspect_err(|error| diagnostics.emit(error.to_diagnostic()))
+    }
+}
+
+impl<F, S, M, B, R> CuePackageLoader<F, S, M, B, R>
+where
+    F: FileSystem,
+    S: HeaderScanner,
+    M: ModFileParser,
+    B: BuildFilter,
+    R: OciRegistryClient,
+{
+    fn load_package_target<SM: SourceMap>(
+        &mut self,
+        working_dir: &Path,
+        target: &str,
+        options: &LoadOptions,
+        source_map: &mut SM,
+    ) -> Result<LoadResult, LoaderError> {
         let clean_wd = clean_path(working_dir);
         let (base_target, explicit_pkg) = split_target_qualifier(target);
 
@@ -1678,10 +1838,65 @@ where
             working_dir: &clean_wd,
             options,
             source_map,
-            diagnostics,
             import_stack: Vec::new(),
             result: LoadResult::default(),
         };
+
+        if is_absolute_package(target) {
+            // Validate the working module before resolving independently of its dependencies.
+            self.registry.find_module_root(&clean_wd)?;
+            if target.ends_with(':') {
+                return Err(LoaderError::PlainDiagnostic(format!(
+                    "scoped qualifier {} without file", go_quote(target, '"')
+                )));
+            }
+            let (module, root, dir) = self.registry.resolve_absolute_package(target, options)?;
+            let mod_path = Path::new(MODULE_FILE);
+            let source = self.registry.fs().read_to_string(&root.join(mod_path))
+                .map_err(|error| LoaderError::PlainDiagnostic(read_error(MODULE_FILE, error).to_string()))?;
+            let file = self.registry.mod_parser.parse_strict(mod_path, &source)
+                .map_err(|error| LoaderError::PlainDiagnostic(error.to_string()))?;
+            let version = module.version();
+            let mod_ctx = ModuleContext {
+                root: root.clone(),
+                mod_file: Some(file),
+                version: Some(version.to_owned()),
+                replacement_imports: None,
+            };
+            let mut import = parse_import_path(target);
+            import.version = semver::major(version);
+            if import.qualifier == "_" {
+                let reason = format!(
+                    "_ is not a valid import path qualifier in {}",
+                    go_quote(&import.to_string(), '"')
+                );
+                return Err(LoaderError::PlainDiagnostic(format!(
+                    "{reason}\n{}", package_lookup_error(import, &reason)
+                )));
+            }
+            if import.qualifier.is_empty() {
+                return Err(LoaderError::PlainDiagnostic(format!(
+                    "cannot determine package name for {}; set it explicitly with ':'",
+                    go_quote(&import.to_string(), '"')
+                )));
+            }
+            let dirs = [(root, dir)];
+            let dep_display = import.unqualified().to_string();
+            let roots = self.load_package_dirs(
+                &mut session,
+                PackageDirSpec {
+                    main_module: Some(&mod_ctx),
+                    from_module: Some(&mod_ctx),
+                    dirs: &dirs,
+                    display_import_path: &dep_display,
+                    requested_pkg: Some(import.qualifier),
+                    in_main_module: true,
+                    resolved_module_version: Some(version.to_owned()),
+                },
+            )?;
+            session.result.roots = roots;
+            return Ok(session.result);
+        }
 
         if base_target.contains("...") {
             self.load_wildcard_pattern(&mut session, &clean_wd, base_target, explicit_pkg)?;
@@ -1705,8 +1920,7 @@ where
         if is_local {
             let mod_ctx = self
                 .registry
-                .find_module_root(&resolved_dir)
-                .inspect_err(|e| session.diagnostics.emit(e.to_diagnostic()))?;
+                .find_module_root(&resolved_dir)?;
             let bound = mod_ctx
                 .as_ref()
                 .map(|m| m.root.clone())
@@ -1726,8 +1940,7 @@ where
                         in_main_module: true,
                         resolved_module_version: None,
                     },
-                )
-                .inspect_err(|e| session.diagnostics.emit(e.to_diagnostic()))?;
+                )?;
             for idx in root_indices {
                 if !session.result.roots.contains(&idx) {
                     session.result.roots.push(idx);
@@ -1737,24 +1950,42 @@ where
         }
 
         // External / module-qualified import path target (e.g. `github.com/cuenv/cuenv/schema` or `:pkg`).
+        crate::module::check_import_path(target)
+            .map_err(|error| LoaderError::PlainDiagnostic(error.to_string()))?;
         let parsed = ImportPath::parse(target)?;
         if parsed.is_stdlib() {
-            return Err(LoaderError::PackageNotFound {
-                target: target.to_owned(),
-                reason: "standard library packages have no filesystem directory".to_owned(),
-            });
+            return Err(LoaderError::PlainDiagnostic(format!(
+                "standard library import path {} cannot be imported as a CUE package",
+                go_quote(target, '"')
+            )));
         }
         let main_mod = self.registry.find_module_root(&clean_wd)?;
+        if main_mod.as_ref().and_then(|ctx| ctx.mod_file.as_ref())
+            .is_none_or(|file| file.module.is_empty())
+        {
+            let message = if let Some(major) = &parsed.major_version {
+                format!("package {target}: {major} is not a valid version to use as an argument; use a fully qualified version like {major}.0.0, {major}.latest, or @latest")
+            } else {
+                NO_MODULE_IMPORTS.to_owned()
+            };
+            return Err(LoaderError::PlainDiagnostic(message));
+        }
         let want_pkg = parsed.effective_package_name().ok_or_else(|| {
             LoaderError::InvalidImportPath {
                 path: target.to_owned(),
                 reason: "cannot determine package name from import path; specify ':pkg'".to_owned(),
             }
         })?;
+        let import = parse_import_path(target);
         let resolved = self
             .registry
             .resolve_import(main_mod.as_ref(), main_mod.as_ref(), &parsed, options)
-            .inspect_err(|e| session.diagnostics.emit(e.to_diagnostic()))?;
+            .map_err(|error| {
+                let reason = self.registry.package_lookup_reason(
+                    main_mod.as_ref(), &parsed, import, &error,
+                );
+                LoaderError::PlainDiagnostic(package_lookup_error(import, &reason))
+            })?;
 
         if let ResolvedImportTarget::Package {
             dirs,
@@ -1776,8 +2007,7 @@ where
                         in_main_module,
                         resolved_module_version,
                     },
-                )
-                .inspect_err(|e| session.diagnostics.emit(e.to_diagnostic()))?;
+                )?;
             for idx in root_indices {
                 if !session.result.roots.contains(&idx) {
                     session.result.roots.push(idx);
@@ -1787,13 +2017,12 @@ where
         Ok(session.result)
     }
 
-    fn load_files<SM: SourceMap, D: DiagnosticSink>(
+    fn load_explicit_files<SM: SourceMap>(
         &mut self,
         working_dir: &Path,
         files: &[&Path],
         options: &LoadOptions,
         source_map: &mut SM,
-        diagnostics: &mut D,
     ) -> Result<LoadResult, LoaderError> {
         if files.is_empty() {
             return Err(LoaderError::NoCueFiles {
@@ -1889,7 +2118,6 @@ where
             working_dir: &clean_wd,
             options,
             source_map,
-            diagnostics,
             import_stack: Vec::new(),
             result: LoadResult::default(),
         };
@@ -1913,35 +2141,26 @@ where
     }
 }
 
-fn import_locations<SM: SourceMap, D>(
-    session: &LoadSession<'_, SM, D>,
+fn package_lookup_error(import: crate::module::ImportPath<'_>, reason: &str) -> String {
+    let path = go_quote(&import.unqualified().to_string(), '"');
+    format!("cannot find package {path}: {reason}")
+}
+
+fn import_position(
+    source_map: &impl SourceMap,
     files: &[LoadedFile],
     raw: &str,
-) -> String {
-    use std::fmt::Write;
-    let mut locations = String::new();
-    for file in files {
-        for import in file.header.imports.iter().filter(|imp| imp.raw_path == raw) {
-            if let Some(pos) = session
-                .source_map
-                .lookup_line_col(file.file_id, import.byte_range.0)
-            {
-                let path = session
-                    .working_dir
-                    .ancestors()
-                    .enumerate()
-                    .find_map(|(depth, base)| {
-                        file.path.strip_prefix(base).ok().map(|relative| {
-                            let prefix = if depth == 0 { "./".into() } else { "../".repeat(depth) };
-                            format!("{prefix}{}", relative.display())
-                        })
-                    })
-                    .unwrap_or_else(|| file.path.display().to_string());
-                let _ = write!(locations, "\n    {path}:{}:{}", pos.line, pos.col);
-            }
-        }
-    }
-    locations
+) -> Option<(PathBuf, u32, u32)> {
+    let canonical = parse_import_path(raw).canonical();
+    let (file, import) = files.iter().filter_map(|file| {
+        let import = file.header.imports.iter()
+            .find(|import| parse_import_path(&import.raw_path).canonical() == canonical)?;
+        Some((file, import))
+    }).min_by_key(|(file, _)| &file.path)?;
+    let source = source_map.get_file(file.file_id)?;
+    let line = source.line_col(import.position).line;
+    let column = import.position - source.line_starts()[(line - 1) as usize] + 1;
+    Some((file.path.clone(), line, column))
 }
 
 fn split_target_qualifier(target: &str) -> (&str, Option<&str>) {
@@ -1957,8 +2176,17 @@ fn split_target_qualifier(target: &str) -> (&str, Option<&str>) {
     (target, None)
 }
 
+fn is_absolute_package(target: &str) -> bool {
+    let version = parse_import_path(target).version;
+    !version.is_empty() && semver::major(version) != version
+}
+
 fn is_file_arg<F: FileSystem>(fs: &F, working_dir: &Path, arg: &str) -> bool {
     if arg.contains("...") || arg.contains(':') || arg.ends_with('/') || arg.ends_with('\\') {
+        return false;
+    }
+    let version = parse_import_path(arg).version;
+    if !version.is_empty() && !version.contains('/') {
         return false;
     }
     let resolved = resolve_path(working_dir, Path::new(arg));
@@ -2429,7 +2657,7 @@ deps: {
             )
             .unwrap_err();
         assert!(matches!(err, LoaderError::ImportCycle { .. }));
-        assert!(diags.has_errors());
+        assert_eq!(diags.diagnostics().len(), 1);
 
         let cue_mod_err = loader
             .load_package(
@@ -2441,6 +2669,7 @@ deps: {
             )
             .unwrap_err();
         assert!(matches!(cue_mod_err, LoaderError::InvalidPath { .. }));
+        assert_eq!(diags.diagnostics().len(), 2);
     }
 
     #[test]
