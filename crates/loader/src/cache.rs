@@ -542,10 +542,10 @@ fn owner_writable(mut perms: Permissions) -> Permissions {
 /// Go `modzip`'s collision checker: rejects duplicate files, names equal under case folding,
 /// and paths used as both a file and a directory (which would also break extraction).
 #[derive(Default)]
-struct CollisionChecker(FxHashMap<String, (String, bool)>);
+pub(crate) struct CollisionChecker(FxHashMap<String, (String, bool)>);
 
 impl CollisionChecker {
-    fn check(&mut self, path: &str, is_dir: bool) -> Result<(), String> {
+    pub(crate) fn check(&mut self, path: &str, is_dir: bool) -> Result<(), String> {
         let folded = fold_case(path);
         match self.0.get(&folded) {
             Some((other, _)) if other != path => {
